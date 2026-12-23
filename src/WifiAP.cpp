@@ -18,9 +18,11 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <utility>
 #include "NDS.h"
 #include "Wifi.h"
 #include "WifiAP.h"
+#include "WifiAPFrame.h"
 #include "Platform.h"
 
 #ifndef __WIN32__
@@ -50,13 +52,13 @@ const u8 WifiAP::APChannel = 6;
 
 #define PWRITE_SEQNO(p)     PWRITE_16(p, SeqNo); SeqNo += 0x10;
 
-#define PWRITE_TXH(p, len, rate) \
+#define PWRITE_TXH(p, len, rate, ch) \
     PWRITE_16(p, 0); \
     PWRITE_16(p, 0); \
     PWRITE_16(p, 0); \
     PWRITE_16(p, 0); \
     PWRITE_8(p, rate); \
-    PWRITE_8(p, APChannel); \
+    PWRITE_8(p, ch); \
     PWRITE_16(p, len);
 
 //#define PALIGN_4(p, base)  p += ((4 - ((ptrdiff_t)(p-base) & 0x3)) & 0x3);
@@ -73,6 +75,22 @@ bool MACIsBroadcast(const u8* a);
 
 WifiAP::WifiAP(Wifi* client, void* userdata) : Client(client), UserData(userdata)
 {
+    USCounter = 0;
+    SeqNo = 0;
+    BeaconDue = false;
+    LastActiveChannel = 0;
+    LastPacketRSSI = WifiAPFrame::DefaultRSSI;
+    ProbeResponseDue = false;
+    ProbeChannel = 0;
+    memset(ProbeRequester, 0, sizeof(ProbeRequester));
+    memset(PacketBuffer, 0, sizeof(PacketBuffer));
+    PacketLen = 0;
+    RXNum = 0;
+    memset(LANBuffer, 0, sizeof(LANBuffer));
+    ScannedCursor = 0;
+    LastScannedFrameUS = 0;
+    PassiveScanEnabled = false;
+    ClientStatus = 0;
 }
 
 WifiAP::~WifiAP()
@@ -86,12 +104,66 @@ void WifiAP::Reset()
     SeqNo = 0x0120;
 
     BeaconDue = false;
+    LastActiveChannel = 0;
+    LastPacketRSSI = WifiAPFrame::DefaultRSSI;
+
+    ProbeResponseDue = false;
+    ProbeChannel = 0;
+    memset(ProbeRequester, 0, sizeof(ProbeRequester));
 
     memset(PacketBuffer, 0, sizeof(PacketBuffer));
     PacketLen = 0;
     RXNum = 0;
 
+    {
+        std::lock_guard<std::mutex> lock(ScannedAPsMutex);
+        ScannedAPLastSent.assign(ScannedAPs.size(), 0);
+        ScannedCursor = 0;
+        LastScannedFrameUS = 0;
+    }
+
     ClientStatus = 0;
+}
+
+void WifiAP::SetScannedAPs(const std::vector<ScannedAP>& aps)
+{
+    std::vector<ScannedAP> sanitized;
+    sanitized.reserve(aps.size());
+
+    for (ScannedAP ap : aps)
+    {
+        if (ap.Channel < 1) ap.Channel = 1;
+        if (ap.Channel > 13) ap.Channel = 13;
+        if (ap.SSIDLen > 32) ap.SSIDLen = 32;
+
+        ap.SSID[32] = '\0';
+        if (ap.SSIDLen < 32)
+            memset(ap.SSID + ap.SSIDLen, 0, 32 - ap.SSIDLen);
+
+        sanitized.push_back(ap);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(ScannedAPsMutex);
+        ScannedAPs = std::move(sanitized);
+        ScannedAPLastSent.assign(ScannedAPs.size(), 0);
+        if (ScannedAPs.empty())
+            ScannedCursor = 0;
+        else
+            ScannedCursor %= ScannedAPs.size();
+    }
+}
+
+void WifiAP::SetPassiveScanEnabled(bool enabled)
+{
+    std::lock_guard<std::mutex> lock(ScannedAPsMutex);
+    PassiveScanEnabled = enabled;
+}
+
+bool WifiAP::IsPassiveScanEnabled() const
+{
+    std::lock_guard<std::mutex> lock(ScannedAPsMutex);
+    return PassiveScanEnabled;
 }
 
 
@@ -108,12 +180,53 @@ void WifiAP::MSTimer()
 }
 
 
-int WifiAP::HandleManagementFrame(const u8* data, int len)
+int WifiAP::HandleManagementFrame(const u8* data, int len, u8 channel)
 {
     // TODO: perfect this
     // noting that frames sent pre-auth/assoc don't have a proper BSSID
     //if (!MACEqual(&data[16], (u8*)APMac)) // check BSSID
     //    return 0;
+
+    u16 framectl = *(u16*)&data[0];
+    u8 subtype = (framectl >> 4) & 0xF;
+
+    u8* base = &PacketBuffer[0];
+    u8* p = base;
+
+    if (subtype == 0x4) // probe request
+    {
+        // Nintendo's WFC setup util sends probe requests when searching for APs
+        // these should be replied with a probe response, which is almost like a beacon
+
+        bool hasScanned = false;
+        {
+            std::lock_guard<std::mutex> lock(ScannedAPsMutex);
+            if (PassiveScanEnabled && !ScannedAPs.empty())
+                hasScanned = true;
+
+            if (hasScanned)
+            {
+                memcpy(ProbeRequester, &data[10], 6);
+                ProbeChannel = channel;
+                ProbeResponseDue = true;
+            }
+        }
+
+        if (channel != APChannel && !hasScanned)
+            return 0;
+
+        if (channel == APChannel && !RXNum)
+        {
+            PacketLen = WifiAPFrame::BuildProbeResponseBody(
+                base, USCounter, SeqNo, &data[10], APMac, APName,
+                (u8) strlen(APName), APChannel, false);
+            RXNum = 1;
+        }
+        return len;
+    }
+
+    if (channel != APChannel)
+        return 0;
 
     if (RXNum)
     {
@@ -121,12 +234,7 @@ int WifiAP::HandleManagementFrame(const u8* data, int len)
         return 0;
     }
 
-    u16 framectl = *(u16*)&data[0];
-
-    u8* base = &PacketBuffer[0];
-    u8* p = base;
-
-    switch ((framectl >> 4) & 0xF)
+    switch (subtype)
     {
     case 0x0: // assoc request
         {
@@ -153,31 +261,6 @@ int WifiAP::HandleManagementFrame(const u8* data, int len)
             PWRITE_16(p, 0); // status (success)
             PWRITE_16(p, 0xC001); // assoc ID
             PWRITE_8(p, 0x01); PWRITE_8(p, 0x02); PWRITE_8(p, 0x82); PWRITE_8(p, 0x84); // rates
-
-            PacketLen = PLEN(p, base);
-            RXNum = 1;
-        }
-        return len;
-
-    case 0x4: // probe request
-        {
-            // Nintendo's WFC setup util sends probe requests when searching for APs
-            // these should be replied with a probe response, which is almost like a beacon
-
-            PWRITE_16(p, 0x0050);
-            PWRITE_16(p, 0x0000); // duration??
-            PWRITE_MAC2(p, (&data[10])); // recv
-            PWRITE_MAC2(p, APMac); // sender
-            PWRITE_MAC2(p, APMac); // BSSID (checkme)
-            PWRITE_SEQNO(p);
-
-            PWRITE_64(p, USCounter);
-            PWRITE_16(p, 128); // beacon interval
-            PWRITE_16(p, 0x0021); // capability
-            PWRITE_8(p, 0x01); PWRITE_8(p, 0x02); PWRITE_8(p, 0x82); PWRITE_8(p, 0x84); // rates
-            PWRITE_8(p, 0x03); PWRITE_8(p, 0x01); PWRITE_8(p, APChannel); // current channel
-            PWRITE_8(p, 0x00); PWRITE_8(p, strlen(APName));
-            memcpy(p, APName, strlen(APName)); p += strlen(APName);
 
             PacketLen = PLEN(p, base);
             RXNum = 1;
@@ -253,7 +336,7 @@ int WifiAP::HandleManagementFrame(const u8* data, int len)
         return len;
 
     default:
-        Log(LogLevel::Warn, "wifiAP: unknown management frame type %X\n", (framectl>>4)&0xF);
+        Log(LogLevel::Warn, "wifiAP: unknown management frame type %X\n", subtype);
         return 0;
     }
 }
@@ -261,16 +344,14 @@ int WifiAP::HandleManagementFrame(const u8* data, int len)
 
 int WifiAP::SendPacket(const u8* data, int len)
 {
-    if (data[9] != APChannel)
-        return 0;
-
+    u8 channel = data[9];
     data += 12;
 
     u16 framectl = *(u16*)&data[0];
     switch ((framectl >> 2) & 0x3)
     {
     case 0: // management
-        return HandleManagementFrame(data, len);
+        return HandleManagementFrame(data, len, channel);
 
     case 1: // control
         // TODO ???
@@ -278,6 +359,9 @@ int WifiAP::SendPacket(const u8* data, int len)
 
     case 2: // data
         {
+            if (channel != APChannel)
+                return 0;
+
             if ((framectl & 0x0300) != 0x0100)
             {
                 Log(LogLevel::Error, "wifiAP: got data frame with bad fromDS/toDS bits %04X\n", framectl);
@@ -312,39 +396,7 @@ int WifiAP::SendPacket(const u8* data, int len)
 
 int WifiAP::RecvPacket(u8* data)
 {
-    if (BeaconDue)
-    {
-        BeaconDue = false;
-
-        // craft beacon
-        u8* base = data + 12;
-        u8* p = base;
-
-        PWRITE_16(p, 0x0080);
-        PWRITE_16(p, 0x0000); // duration??
-        PWRITE_MAC(p, 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF); // recv
-        PWRITE_MAC2(p, APMac); // sender
-        PWRITE_MAC2(p, APMac); // BSSID
-        PWRITE_SEQNO(p);
-
-        PWRITE_64(p, USCounter);
-        PWRITE_16(p, 128); // beacon interval
-        PWRITE_16(p, 0x0021); // capability
-        PWRITE_8(p, 0x01); PWRITE_8(p, 0x02); PWRITE_8(p, 0x82); PWRITE_8(p, 0x84); // rates
-        PWRITE_8(p, 0x03); PWRITE_8(p, 0x01); PWRITE_8(p, APChannel); // current channel
-        PWRITE_8(p, 0x05); PWRITE_8(p, 0x04); PWRITE_8(p, 0); PWRITE_8(p, 0); PWRITE_8(p, 0); PWRITE_8(p, 0); // TIM
-        PWRITE_8(p, 0x00); PWRITE_8(p, strlen(APName));
-        memcpy(p, APName, strlen(APName)); p += strlen(APName);
-
-        PALIGN_4(p, base);
-        PWRITE_32(p, 0xDEADBEEF); // checksum. doesn't matter for now
-
-        int len = PLEN(p, base);
-        p = data;
-        PWRITE_TXH(p, len, 20);
-
-        return len+12;
-    }
+    LastPacketRSSI = WifiAPFrame::DefaultRSSI;
 
     if (RXNum)
     {
@@ -361,9 +413,120 @@ int WifiAP::RecvPacket(u8* data)
 
         int len = PLEN(p, base);
         p = data;
-        PWRITE_TXH(p, len, 20);
+        PWRITE_TXH(p, len, 20, APChannel);
 
         return len+12;
+    }
+
+    int activeChannel = Client ? Client->GetCurrentChannel() : 0;
+    if (activeChannel != LastActiveChannel)
+    {
+        LastActiveChannel = activeChannel;
+        if (activeChannel != 0)
+        {
+            // Ensure melonAP sends a beacon promptly when the DS tunes to its channel.
+            BeaconDue = true;
+        }
+    }
+
+    // Scanned APs are discovery-only entries. Some games (e.g. Treasure World)
+    // only scan channels 1, 7 and 13, so replay scanned APs on whichever channel
+    // the DS is currently tuned to instead of requiring an exact channel match.
+    // A rotating cursor and per-AP cooldown ensure every AP is eventually
+    // delivered while avoiding flooding the same AP across channels.
+    static constexpr u64 kScannedBeaconIntervalUs = 128000; // 128 ms
+    static constexpr u64 kScannedFrameSpacingUs = 4096;    // ~4 ms between injected frames
+    auto popDueScannedAP = [&](bool probeResponse, const u8* dst) -> int
+    {
+        if (activeChannel == 0 || ScannedAPs.empty())
+            return 0;
+
+        if (LastScannedFrameUS != 0 && (USCounter - LastScannedFrameUS) < kScannedFrameSpacingUs)
+            return 0;
+
+        if (ScannedAPLastSent.size() != ScannedAPs.size())
+            ScannedAPLastSent.assign(ScannedAPs.size(), 0);
+
+        if (ScannedCursor >= ScannedAPs.size())
+            ScannedCursor = 0;
+
+        for (std::size_t i = 0; i < ScannedAPs.size(); i++)
+        {
+            std::size_t idx = (ScannedCursor + i) % ScannedAPs.size();
+            u64 lastSent = ScannedAPLastSent[idx];
+            if (lastSent != 0 && (USCounter - lastSent) < kScannedBeaconIntervalUs)
+                continue;
+
+            const ScannedAP& ap = ScannedAPs[idx];
+
+            u8 ssid[33];
+            u8 ssidLen = ap.SSIDLen > 32 ? 32 : ap.SSIDLen;
+            memcpy(ssid, ap.SSID, ssidLen);
+            ssid[ssidLen] = '\0';
+
+            u16 rssiWord = WifiAPFrame::EncodeRSSIWord(ap.RSSI);
+            int len;
+            if (probeResponse)
+            {
+                len = WifiAPFrame::BuildProbeResponseFrame(
+                    data, USCounter, SeqNo, dst, ap.BSSID,
+                    (const char*) ssid, ssidLen, (u8) activeChannel, rssiWord, ap.Encrypted);
+            }
+            else
+            {
+                len = WifiAPFrame::BuildBeaconFrame(
+                    data, USCounter, SeqNo, ap.BSSID,
+                    (const char*) ssid, ssidLen, (u8) activeChannel, rssiWord, ap.Encrypted);
+            }
+
+            ScannedAPLastSent[idx] = USCounter;
+            LastScannedFrameUS = USCounter;
+            ScannedCursor = (idx + 1) % ScannedAPs.size();
+            LastPacketRSSI = rssiWord;
+            return len;
+        }
+
+        return 0;
+    };
+
+    if (ProbeResponseDue)
+    {
+        std::lock_guard<std::mutex> lock(ScannedAPsMutex);
+        if (!PassiveScanEnabled || ProbeChannel != activeChannel)
+        {
+            ProbeResponseDue = false;
+        }
+        else
+        {
+            int len = popDueScannedAP(true, ProbeRequester);
+            if (len > 0)
+                return len;
+            ProbeResponseDue = false;
+        }
+    }
+
+    if (BeaconDue && activeChannel != 0)
+    {
+        BeaconDue = false;
+        if (activeChannel == APChannel)
+        {
+            int len = WifiAPFrame::BuildBeaconFrame(
+                data, USCounter, SeqNo, APMac, APName,
+                (u8) strlen(APName), APChannel, WifiAPFrame::DefaultRSSI, false);
+            LastPacketRSSI = WifiAPFrame::DefaultRSSI;
+            return len;
+        }
+    }
+
+    if (activeChannel != 0)
+    {
+        std::lock_guard<std::mutex> lock(ScannedAPsMutex);
+        if (PassiveScanEnabled)
+        {
+            int len = popDueScannedAP(false, nullptr);
+            if (len > 0)
+                return len;
+        }
     }
 
     if (ClientStatus < 2) return 0;
@@ -409,7 +572,7 @@ int WifiAP::RecvPacket(u8* data)
 
         int len = PLEN(p, base);
         p = data;
-        PWRITE_TXH(p, len, 20);
+        PWRITE_TXH(p, len, 20, APChannel);
 
         return len+12;
     }

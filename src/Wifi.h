@@ -19,11 +19,12 @@
 #ifndef WIFI_H
 #define WIFI_H
 
+#include <vector>
 #include "Savestate.h"
+#include "WifiAP.h"
 
 namespace melonDS
 {
-class WifiAP;
 class NDS;
 class Wifi
 {
@@ -173,6 +174,11 @@ public:
     const u8* GetMAC() const;
     const u8* GetBSSID() const;
 
+    int GetCurrentChannel() const;
+
+    void SetScannedAPs(const std::vector<ScannedAP>& aps);
+    void SetPassiveScanEnabled(bool enabled);
+
 private:
     melonDS::NDS& NDS;
     u8 RAM[0x2000];
@@ -229,6 +235,7 @@ private:
     u32 RXBufferPtr;
     int RXTime;
     u32 RXHalfwordTimeMask;
+    u16 RXPacketRSSI;
 
     u32 ComStatus; // 0=waiting for packets  1=receiving  2=sending
     u32 TXCurSlot;
