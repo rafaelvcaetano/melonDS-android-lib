@@ -19,11 +19,24 @@
 #ifndef WIFIAP_H
 #define WIFIAP_H
 
+#include <cstddef>
+#include <mutex>
+#include <vector>
 #include "types.h"
 
 namespace melonDS
 {
 class Wifi;
+
+struct ScannedAP
+{
+    u8 BSSID[6];
+    char SSID[33];     // Null-terminated, max 32 bytes
+    u8 SSIDLen;
+    u8 Channel;        // 2.4 GHz channel (1-13)
+    s8 RSSI;           // Signal strength in dBm
+    bool Encrypted;    // Sets Privacy bit in Capability Info
+};
 
 class WifiAP
 {
@@ -42,6 +55,13 @@ public:
     int SendPacket(const u8* data, int len);
     int RecvPacket(u8* data);
 
+    void SetScannedAPs(const std::vector<ScannedAP>& aps);
+    void SetPassiveScanEnabled(bool enabled);
+    bool IsPassiveScanEnabled() const;
+
+    // RSSI word (MAX | MIN << 8) for the most recently returned frame.
+    u16 GetLastPacketRSSI() const { return LastPacketRSSI; }
+
 private:
     Wifi* Client;
     void* UserData;
@@ -51,6 +71,13 @@ private:
     u16 SeqNo;
 
     bool BeaconDue;
+    int LastActiveChannel;
+    u16 LastPacketRSSI;
+
+    // pending probe responses for scanned APs
+    bool ProbeResponseDue;
+    u8 ProbeChannel;
+    u8 ProbeRequester[6];
 
     u8 PacketBuffer[2048];
     int PacketLen;
@@ -58,11 +85,18 @@ private:
 
     u8 LANBuffer[2048];
 
+    std::vector<ScannedAP> ScannedAPs;
+    std::vector<u64> ScannedAPLastSent;
+    std::size_t ScannedCursor;
+    u64 LastScannedFrameUS;
+    mutable std::mutex ScannedAPsMutex;
+    bool PassiveScanEnabled;
+
     // this is a lazy AP, we only keep track of one client
     // 0=disconnected 1=authenticated 2=associated
     int ClientStatus;
 
-    int HandleManagementFrame(const u8* data, int len);
+    int HandleManagementFrame(const u8* data, int len, u8 channel);
 };
 
 }

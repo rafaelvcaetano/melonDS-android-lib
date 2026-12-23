@@ -220,6 +220,7 @@ void Wifi::Reset()
     RXBufferPtr = 0;
     RXTime = 0;
     RXHalfwordTimeMask = 0xFFFFFFFF;
+    RXPacketRSSI = 0x4080;
 
     MPReplyTimer = 0;
     MPClientMask = 0;
@@ -238,6 +239,23 @@ void Wifi::Reset()
     RXTimestamp = 0;
 
     WifiAP->Reset();
+}
+
+void Wifi::SetScannedAPs(const std::vector<ScannedAP>& aps)
+{
+    if (WifiAP)
+        WifiAP->SetScannedAPs(aps);
+}
+
+void Wifi::SetPassiveScanEnabled(bool enabled)
+{
+    if (WifiAP)
+        WifiAP->SetPassiveScanEnabled(enabled);
+}
+
+int Wifi::GetCurrentChannel() const
+{
+    return CurChannel;
 }
 
 void Wifi::DoSavestate(Savestate* file)
@@ -1467,7 +1485,7 @@ void Wifi::FinishRX()
         IncrementRXAddr(headeraddr);
         *(u16*)&RAM[headeraddr] = *(u16*)&RXBuffer[8]; // frame length
         IncrementRXAddr(headeraddr);
-        *(u16*)&RAM[headeraddr] = 0x4080; // RSSI
+        *(u16*)&RAM[headeraddr] = RXPacketRSSI; // RSSI
 
         // signal successful reception
 
@@ -1550,6 +1568,7 @@ void Wifi::MPClientReplyRX(int client)
 
     *(u16*)&RXBuffer[6] = txrate;
     *(u16*)&RXBuffer[8] = framelen;
+    RXPacketRSSI = 0x4080;
 
     RXTimestamp = 0;
     StartRX();
@@ -1575,12 +1594,16 @@ bool Wifi::CheckRX(int type) // 0=regular 1=MP replies 2=MP host frames
     for (;;)
     {
         timestamp = 0;
+        bool fromAP = false;
 
         if (type == 0)
         {
             rxlen = Platform::MP_RecvPacket(RXBuffer, &timestamp, NDS.UserData);
             if ((rxlen <= 0) && (!IsMP))
+            {
                 rxlen = WifiAP->RecvPacket(RXBuffer);
+                fromAP = rxlen > 0;
+            }
         }
         else
         {
@@ -1635,6 +1658,8 @@ bool Wifi::CheckRX(int type) // 0=regular 1=MP replies 2=MP host frames
             framelen -= (IOPORT(W_RXLenCrop) << 1) & 0x1FE;
 
         if (framelen < 0) framelen = 0;
+
+        RXPacketRSSI = fromAP ? WifiAP->GetLastPacketRSSI() : 0x4080;
 
         break;
     }
